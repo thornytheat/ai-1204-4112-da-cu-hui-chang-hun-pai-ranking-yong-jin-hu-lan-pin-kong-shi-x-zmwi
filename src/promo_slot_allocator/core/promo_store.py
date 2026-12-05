@@ -100,6 +100,9 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         campaign_id TEXT NOT NULL,
         policy_version INTEGER NOT NULL,
         policy_hash TEXT NOT NULL,
+        margin_rule_set_version INTEGER,
+        margin_rule_fingerprint TEXT,
+        margin_rule_snapshot_json TEXT,
         total_slots INTEGER NOT NULL,
         allocated_slots INTEGER NOT NULL,
         blocked_count INTEGER NOT NULL,
@@ -110,6 +113,10 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     """
+    CREATE INDEX IF NOT EXISTS idx_slot_receipts_margin_rule_version
+    ON slot_receipts (margin_rule_set_version)
+    """,
+    """
     CREATE TABLE IF NOT EXISTS receipt_slot_items (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         receipt_id TEXT NOT NULL,
@@ -117,7 +124,9 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         sku_id TEXT NOT NULL,
         brand_id TEXT NOT NULL,
         shop_id TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT '',
         channel TEXT NOT NULL,
+        applied_rule_id TEXT NOT NULL DEFAULT '',
         final_score REAL NOT NULL,
         net_margin_rate TEXT NOT NULL,
         urgency_multiplier REAL NOT NULL,
@@ -130,12 +139,40 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         receipt_id TEXT NOT NULL,
         sku_id TEXT NOT NULL,
         brand_id TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT '',
         rule_id TEXT NOT NULL,
+        matched_rule_ids TEXT NOT NULL DEFAULT '',
+        rule_snapshot_json TEXT,
         verdict TEXT NOT NULL,
         net_margin_rate TEXT NOT NULL,
         reason TEXT NOT NULL,
         FOREIGN KEY (receipt_id) REFERENCES slot_receipts(receipt_id) ON DELETE CASCADE
     )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS margin_rule_set_versions (
+        rule_set_version INTEGER PRIMARY KEY,
+        fingerprint TEXT NOT NULL UNIQUE,
+        rules_json TEXT NOT NULL,
+        change_note TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS venue_margin_bindings (
+        venue_id TEXT PRIMARY KEY,
+        rule_set_version INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL,
+        binding_scope TEXT NOT NULL DEFAULT 'venue',
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (rule_set_version)
+            REFERENCES margin_rule_set_versions(rule_set_version)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_margin_bindings_rule_version
+    ON venue_margin_bindings (rule_set_version)
     """,
 )
 

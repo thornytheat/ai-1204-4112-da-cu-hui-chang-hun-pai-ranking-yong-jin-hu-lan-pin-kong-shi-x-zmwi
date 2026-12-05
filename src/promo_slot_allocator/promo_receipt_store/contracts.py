@@ -18,15 +18,21 @@ class GuardBlockRecord:
     verdict: str
     net_margin_rate: str
     reason: str
+    category: str = ""
+    matched_rule_ids: tuple[str, ...] = ()
+    rule_snapshot: dict[str, Any] | None = None
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "sku_id": self.sku_id,
             "brand_id": self.brand_id,
+            "category": self.category,
             "rule_id": self.rule_id,
+            "matched_rule_ids": list(self.matched_rule_ids),
             "verdict": self.verdict,
             "net_margin_rate": self.net_margin_rate,
             "reason": self.reason,
+            "rule_snapshot": dict(self.rule_snapshot) if self.rule_snapshot else None,
         }
 
 
@@ -50,6 +56,9 @@ class AllocationReceipt:
     guard_blocks: tuple[GuardBlockRecord, ...]
     created_at: str
     idempotent_replay: bool = False
+    margin_rule_set_version: int | None = None
+    margin_rule_fingerprint: str | None = None
+    margin_rule_snapshot: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +68,9 @@ class AllocationReceipt:
             "campaign_id": self.campaign_id,
             "policy_version": self.policy_version,
             "policy_hash": self.policy_hash,
+            "margin_rule_set_version": self.margin_rule_set_version,
+            "margin_rule_fingerprint": self.margin_rule_fingerprint,
+            "margin_rule_snapshot": [dict(r) for r in self.margin_rule_snapshot],
             "total_slots": self.total_slots,
             "allocated_slots": self.allocated_slots,
             "blocked_count": self.blocked_count,
@@ -79,6 +91,7 @@ class ReceiptQueryFilter:
     venue_id: str | None = None
     campaign_id: str | None = None
     policy_version: int | None = None
+    margin_rule_set_version: int | None = None
     limit: int = 20
 
 
@@ -93,6 +106,7 @@ class VenueRunBundle:
     suppressed_expired_skus: tuple[str, ...]
     urgency_cache_stats: dict[str, Any]
     brand_usage_after: dict[str, int] = field(default_factory=dict)
+    margin_rule_cache_stats: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -103,6 +117,7 @@ class VenueRunBundle:
             "suppressed_expired_skus": list(self.suppressed_expired_skus),
             "urgency_cache_stats": dict(self.urgency_cache_stats),
             "brand_usage_after": dict(self.brand_usage_after),
+            "margin_rule_cache_stats": dict(self.margin_rule_cache_stats),
         }
 
 
@@ -115,3 +130,4 @@ class LedgerSummary:
     total_blocked_candidates: int
     policy_versions_seen: tuple[int, ...]
     degraded_runs: int
+    margin_rule_versions_seen: tuple[int, ...] = ()

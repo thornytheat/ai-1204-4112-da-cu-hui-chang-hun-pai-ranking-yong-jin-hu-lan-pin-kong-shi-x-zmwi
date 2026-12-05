@@ -142,6 +142,39 @@ def build_parser() -> argparse.ArgumentParser:
     rcpt_cmd.add_argument("--venue-id", default=None, help="Filter by venue_id")
     rcpt_cmd.add_argument("--limit", type=int, default=20, help="Max receipts to return")
 
+    mr_pub = sub.add_parser(
+        "publish-margin-rules",
+        help="Append a site-wide margin-rule version-chain node",
+    )
+    mr_pub.add_argument("--input", required=True, help="Path to margin rule-set JSON")
+    mr_pub.add_argument(
+        "--bind-global",
+        action="store_true",
+        help="Atomically rebind the global default venue to the new version",
+    )
+    mr_pub.add_argument(
+        "--venue-id",
+        action="append",
+        default=None,
+        help="Venue to bind (repeatable); omitted venues keep their prior binding",
+    )
+
+    mr_bind = sub.add_parser(
+        "bind-margin-rules",
+        help="Atomically switch a venue to an existing rule-set version",
+    )
+    mr_bind.add_argument("--venue-id", required=True, help="Target venue_id")
+    mr_bind.add_argument("--rule-set-version", required=True, type=int)
+
+    mr_rb = sub.add_parser(
+        "rollback-margin-rules",
+        help="Roll a venue binding back to a prior rule-set version",
+    )
+    mr_rb.add_argument("--venue-id", required=True, help="Target venue_id")
+    mr_rb.add_argument("--rule-set-version", required=True, type=int)
+
+    sub.add_parser("margin-rules", help="List margin-rule version chain and venue bindings")
+
     return parser
 
 
@@ -180,6 +213,56 @@ def main(argv: list[str] | None = None) -> int:
             output = {
                 "count": len(items),
                 "receipts": [item.to_dict() for item in items],
+            }
+        elif args.command == "publish-margin-rules":
+            svc = PromoReceiptService(_default_db_path(args.db))
+            payload = _load_json(Path(args.input))
+            rules = payload.get("rules", payload)
+            result = svc.publish_margin_rule_set(
+                rules,
+                change_note=str(payload.get("change_note", "")),
+                bind_venues=tuple(args.venue_id or ()),
+                bind_global=bool(args.bind_global),
+            )
+            output = {
+                "status": "published",
+                "rule_set": result.rule_set.to_dict(),
+                "bound_venues": list(result.bound_venues),
+                "published_at": result.published_at,
+            }
+        elif args.command == "bind-margin-rules":
+            svc = PromoReceiptService(_default_db_path(args.db))
+            switch = svc.switch_venue_margin_binding(
+                args.venue_id,
+                args.rule_set_version,
+            )
+            output = {
+                "status": "bound",
+                "venue_id": switch.venue_id,
+                "previous_rule_set_version": switch.previous_rule_set_version,
+                "active_rule_set_version": switch.active_rule_set_version,
+                "switched": switch.switched,
+                "updated_at": switch.updated_at,
+            }
+        elif args.command == "rollback-margin-rules":
+            svc = PromoReceiptService(_default_db_path(args.db))
+            rollback = svc.rollback_venue_margin_rules(
+                args.venue_id,
+                args.rule_set_version,
+            )
+            output = {
+                "status": "rolled_back",
+                "venue_id": rollback.venue_id,
+                "rolled_back_from_version": rollback.rolled_back_from_version,
+                "restored_rule_set_version": rollback.restored_rule_set_version,
+                "restored_fingerprint": rollback.restored_fingerprint,
+                "updated_at": rollback.updated_at,
+            }
+        elif args.command == "margin-rules":
+            svc = PromoReceiptService(_default_db_path(args.db))
+            output = {
+                "rule_set_versions": [v.to_dict() for v in svc.list_margin_rule_versions()],
+                "bindings": [b.__dict__ for b in svc.list_margin_bindings()],
             }
         else:
             parser.error(f"Unknown command: {args.command}")

@@ -15,6 +15,18 @@ from promo_slot_allocator.campaign_intent_scorer.contracts import PromoIntentFea
 from promo_slot_allocator.campaign_intent_scorer.service import CampaignIntentService
 from promo_slot_allocator.core.promo_store import PromoSQLiteStore, load_promo_config
 from promo_slot_allocator.countdown_urgency_decay.service import CountdownUrgencyService
+from promo_slot_allocator.margin_floor_guard.contracts import MarginRule
+from promo_slot_allocator.margin_floor_guard.rule_set_cache import MarginRuleSetCache
+from promo_slot_allocator.margin_floor_guard.rule_version_contracts import (
+    MarginBindingSwitchResult,
+    MarginRulePublishResult,
+    MarginRuleRollbackResult,
+    MarginRuleSetVersion,
+)
+from promo_slot_allocator.margin_floor_guard.rule_version_registry import (
+    GLOBAL_BINDING_VENUE,
+    MarginRuleRegistry,
+)
 from promo_slot_allocator.margin_floor_guard.service import MarginFloorGuardService
 from promo_slot_allocator.multitask_bid_ranker.contracts import CandidateListing
 from promo_slot_allocator.multitask_bid_ranker.service import MultitaskBidRankerService
@@ -48,12 +60,22 @@ class PromoReceiptService:
             ips_propensity_floor=float(self.config.get("ips_propensity_floor", 0.08)),
             ips_max_weight=float(self.config.get("ips_max_weight", 8.0)),
         )
-        self.margin_service = MarginFloorGuardService.from_config_dicts(
-            list(self.config.get("margin_rules", [])),
-            gateway_fee_rate=str(
+        # M3 margin guard starts from the config bootstrap rules; the version chain
+        # becomes authoritative once seeded below.
+        bootstrap_rules = [
+            MarginRule.from_dict(item) for item in self.config.get("margin_rules", [])
+        ]
+        self.margin_rule_cache = MarginRuleSetCache()
+        self.margin_registry = MarginRuleRegistry(self.store)
+        self.margin_service = MarginFloorGuardService(
+            bootstrap_rules,
+            gateway_fee_rate=Decimal(
                 self.config.get("default_policy", {}).get("gateway_fee_rate", "0.006")
             ),
+            rule_set_cache=self.margin_rule_cache,
         )
+        self._seed_bootstrap_rule_set(bootstrap_rules)
+
         self.capper_service = BrandFreqCapperService(self.store)
         self.urgency_service = CountdownUrgencyService(self.capper_service)
         self.solver_service = SlotConstraintSolverService(self.capper_service)
@@ -64,6 +86,117 @@ class PromoReceiptService:
             self.capper_service.ensure_default_policy(
                 CampaignPolicySpec.from_dict(default_policy_raw)
             )
+
+    def _seed_bootstrap_rule_set(self, bootstrap_rules: list[MarginRule]) -> None:
+        """Seed chain v1 from config and bind the global default if no binding exists."""
+        if not bootstrap_rules:
+            return
+        existing = self.margin_registry.list_rule_set_versions()
+        if not existing:
+            rule_set = self.margin_registry.publish_rule_set(
+                bootstrap_rules,
+                change_note="bootstrap from promo_slots.json",
+            )
+            if self.margin_registry.resolve_binding(GLOBAL_BINDING_VENUE) is None:
+                self.margin_registry.bind_venue(
+                    GLOBAL_BINDING_VENUE,
+                    rule_set.rule_set_version,
+                    binding_scope="global",
+                )
+            self.margin_service = MarginFloorGuardService.from_rule_set(
+                rule_set,
+                gateway_fee_rate=Decimal(
+                    self.config.get("default_policy", {}).get("gateway_fee_rate", "0.006")
+                ),
+                rule_set_cache=self.margin_rule_cache,
+            )
+
+    # ------------------------------------------------- margin rule version-chain API
+    def publish_margin_rule_set(
+        self,
+        rule_dicts: list[dict[str, Any]],
+        *,
+        change_note: str = "",
+        bind_venues: list[str] | tuple[str, ...] | None = None,
+        bind_global: bool = False,
+    ) -> MarginRulePublishResult:
+        """Append a new margin-rule chain node and atomically (re)bind venues/global.
+
+        Publishing the chain node and moving binding pointers run as separate
+        transactions; a failed binding leaves the previous binding intact, so the
+        venue keeps its prior effective floor (no half-switched state).
+        """
+        rules = [MarginRule.from_dict(item) for item in rule_dicts]
+        rule_set = self.margin_registry.publish_rule_set(rules, change_note=change_note)
+        bound: list[str] = []
+        if bind_global:
+            self.margin_registry.bind_venue(
+                GLOBAL_BINDING_VENUE,
+                rule_set.rule_set_version,
+                binding_scope="global",
+            )
+            self.margin_rule_cache.invalidate_venue(GLOBAL_BINDING_VENUE)
+            bound.append(GLOBAL_BINDING_VENUE)
+        for venue_id in bind_venues or ():
+            self.margin_registry.bind_venue(
+                str(venue_id), rule_set.rule_set_version, binding_scope="venue"
+            )
+            self.margin_rule_cache.invalidate_venue(str(venue_id))
+            bound.append(str(venue_id))
+        return MarginRulePublishResult(
+            rule_set=rule_set,
+            published_at=rule_set.created_at,
+            bound_venues=tuple(bound),
+        )
+
+    def switch_venue_margin_binding(
+        self,
+        venue_id: str,
+        rule_set_version: int,
+    ) -> MarginBindingSwitchResult:
+        """Atomically switch one venue to an existing rule-set version."""
+        result = self.margin_registry.bind_venue(
+            venue_id, rule_set_version, binding_scope="venue"
+        )
+        if result.switched:
+            self.margin_rule_cache.invalidate_venue(venue_id)
+        return result
+
+    def rollback_venue_margin_rules(
+        self,
+        venue_id: str,
+        target_rule_set_version: int,
+    ) -> MarginRuleRollbackResult:
+        """Roll a venue binding back to a prior chain node and invalidate stale cache."""
+        result = self.margin_registry.rollback_binding(venue_id, target_rule_set_version)
+        self.margin_rule_cache.invalidate_venue(venue_id)
+        return result
+
+    def get_active_margin_rule_set(self, venue_id: str) -> MarginRuleSetVersion | None:
+        return self.margin_registry.load_active_rule_set(venue_id)
+
+    def list_margin_rule_versions(self) -> tuple[MarginRuleSetVersion, ...]:
+        return self.margin_registry.list_rule_set_versions()
+
+    def list_margin_bindings(self):
+        return self.margin_registry.list_bindings()
+
+    def _resolve_guard_service(
+        self,
+        venue_id: str,
+        gateway_fee_rate: Decimal,
+    ) -> tuple[MarginFloorGuardService, MarginRuleSetVersion | None]:
+        """Build the guard service from the venue's bound rule-set version."""
+        rule_set = self.margin_registry.load_active_rule_set(venue_id)
+        if rule_set is None:
+            return self.margin_service, None
+        service = MarginFloorGuardService.from_rule_set(
+            rule_set,
+            gateway_fee_rate=gateway_fee_rate,
+            rule_set_cache=self.margin_rule_cache,
+        )
+        return service, rule_set
+
 
     def publish_campaign_policy(
         self,
@@ -100,6 +233,7 @@ class PromoReceiptService:
                 suppressed_expired_skus=(),
                 urgency_cache_stats=self.urgency_service.cache_stats(venue_id).to_dict(),
                 brand_usage_after=dict(snapshot.brand_counts),
+                margin_rule_cache_stats=self.margin_rule_cache.snapshot_stats(venue_id),
             )
 
         # M1: Stabilized intent scoring
@@ -118,10 +252,16 @@ class PromoReceiptService:
         active_policy = self.capper_service.get_active_policy(venue_id, now_iso)
         cap_snapshot = self.capper_service.get_cap_snapshot(active_policy, now_iso)
 
-        # M3: Exact Decimal margin & commission floor guardrails
-        guard_report = self.margin_service.evaluate_batch(
+        # M3: Exact Decimal margin & commission floor guardrails, resolved from the
+        # venue-bound rule-set version on the independent margin-rule version chain.
+        guard_service, active_rule_set = self._resolve_guard_service(
+            venue_id,
+            Decimal(active_policy.gateway_fee_rate),
+        )
+        guard_report = guard_service.evaluate_batch(
             rank_summary.ranked_listings,
             gateway_fee_rate=Decimal(active_policy.gateway_fee_rate),
+            venue_id=venue_id,
         )
 
         # M5: Countdown urgency boost & expired suppression (auto-invalidates on policy_hash change)
@@ -156,8 +296,12 @@ class PromoReceiptService:
             plan.shop_increments,
         )
 
-        # M7: Persist immutable allocation receipt to SQLite WAL
-        receipt = self.ledger.write_receipt(plan, guard_report.blocked_listings)
+        # M7: Persist immutable allocation receipt to SQLite WAL (with rule-set snapshot)
+        receipt = self.ledger.write_receipt(
+            plan,
+            guard_report.blocked_listings,
+            active_rule_set=active_rule_set,
+        )
 
         return VenueRunBundle(
             receipt=receipt,
@@ -170,6 +314,7 @@ class PromoReceiptService:
             ),
             urgency_cache_stats=urgency_report.cache_stats.to_dict(),
             brand_usage_after=dict(updated_snapshot.brand_counts),
+            margin_rule_cache_stats=self.margin_rule_cache.snapshot_stats(venue_id),
         )
 
     def list_receipts(self, query: ReceiptQueryFilter | None = None) -> tuple[AllocationReceipt, ...]:

@@ -46,16 +46,27 @@
 
 - `promo_policies`：按 `(venue_id, campaign_id, version)` 唯一约束存储策略版本、`status`（`active` / `superseded`）与 `policy_hash`。
 - `brand_slot_usage`：按 `(venue_id, campaign_id, policy_version, window_bucket, entity_type, entity_id)` 累加实时品牌与店铺坑位曝光数。
-- `slot_receipts`：按 `receipt_id` 主键与 `request_id` 唯一索引存储每次坑位分配的策略版本、哈希、降级原因、审计摘要与指标 JSON。
-- `receipt_slot_items`：外键关联 `slot_receipts`，逐条记录终排坑位单的 SKU、通道、净毛利率与紧迫度倍率。
-- `receipt_guard_blocks`：外键关联 `slot_receipts`，记录被毛利 / 佣金护栏拦截的候选及命中规则 ID。
+- `margin_rule_set_versions`：**只追加**的全站毛利规则版本链。主键 `rule_set_version` 单调递增，`fingerprint` 为规则集规范化 SHA-256（24 位）内容指纹，`rules_json` 固化该版本全量规则；发布只插入新行，永不就地改写历史节点。
+- `venue_margin_bindings`：会场到规则版本的绑定指针。`venue_id` 主键（含全局默认 `*`）保证同一会场同一时刻最多一行有效绑定，即“不可能同时挂两套有效底线”；切换在单事务内 `UPSERT`，失败回滚保留上一版。
+- `slot_receipts`：按 `receipt_id` 主键与 `request_id` 唯一索引存储每次坑位分配的策略版本、哈希、**毛利规则版本（`margin_rule_set_version`）、规则指纹（`margin_rule_fingerprint`）与规则全量快照（`margin_rule_snapshot_json`）**、降级原因、审计摘要与指标 JSON。
+- `receipt_slot_items`：外键关联 `slot_receipts`，逐条记录终排坑位单的 SKU、类目（`category`）、通道、净毛利率、紧迫度倍率与命中规则 ID（`applied_rule_id`）。
+- `receipt_guard_blocks`：外键关联 `slot_receipts`，记录被毛利 / 佣金护栏拦截候选的类目、命中规则 ID、全部候选规则（`matched_rule_ids`）与命中规则快照（`rule_snapshot_json`）。
+
+### 2.1 毛利规则版本耦合裁定
+
+| 方案 | 单键锚定回执 / 清旧曲线 | 全站急调成本 | 历史回执溯源 |
+| --- | --- | --- | --- |
+| 规则编入各会场策略指纹 | 单 `policy_hash` 即可 | 需逐会场换版，切换中途失败会出现跨会场规则代际不一致 | 仅一套版本，溯源简单 |
+| **独立规则版本链 + 会场绑定（采纳）** | 回执同时锚定 `policy_hash` 与 `margin_rule_fingerprint` 双键，并内嵌规则快照 | 一次发布追加链节点，绑定指针一次覆盖全站 / 全局 | 回执内嵌不可变规则快照，历史还原无需回放在线版本 |
+
+**裁定依据**：大促中途“全站毛利红线急调”是平台级、跨会场的运营动作，其首要不变量是“全站同一时刻只有一套有效底线、切换失败保留上一版”。独立版本链把规则变更与逐会场策略发布解耦：规则链只追加、绑定指针单事务切换，天然满足单有效底线与失败保留；策略指纹继续只刻画坑位 / 紧迫度行为，避免无关规则调整迫使所有会场策略换版。历史回执通过内嵌的规则全量快照 + 双键指纹完成自包含溯源，消除“两套版本对查”的歧义。
 
 ## 3. 错误码规范
 
 | HTTP 状态码 | 错误码 | 触发场景 |
 | --- | --- | --- |
 | `400` | `INVALID_CANDIDATE` | 候选特征缺失、NaN/Inf、概率越界或非法通道 |
-| `400` | `MARGIN_VIOLATION` | 毛利规则配置非法或非有限 Decimal |
+| `400` | `MARGIN_VIOLATION` | 毛利规则配置非法、非有限 Decimal、指纹校验失败，或绑定 / 回滚指向不存在的规则版本 |
 | `400` | `SLOT_BUDGET_ERROR` | 坑位预算越界或通道占比和为 0 |
 | `404` | `POLICY_NOT_FOUND` | 请求时刻无匹配生效策略 |
 | `404` | `RECEIPT_NOT_FOUND` | 指定 `receipt_id` 不存在 |
@@ -68,3 +79,15 @@
 - `python3 -m promo_slot_allocator.cli publish-policy --input FILE [--supersede] [--db PATH]`：发布策略。
 - `python3 -m promo_slot_allocator.cli allocate --input FILE [--db PATH]`：执行单次坑位分配。
 - `python3 -m promo_slot_allocator.cli receipts [--venue-id ID] [--limit N] [--db PATH]`：查询落库回执。
+- `python3 -m promo_slot_allocator.cli publish-margin-rules --input FILE [--bind-global] [--venue-id ID ...] [--db PATH]`：向毛利规则版本链追加新节点，并可原子绑定全局默认或指定会场。
+- `python3 -m promo_slot_allocator.cli bind-margin-rules --venue-id ID --rule-set-version N [--db PATH]`：单事务切换会场规则绑定（失败保留上一版）。
+- `python3 -m promo_slot_allocator.cli rollback-margin-rules --venue-id ID --rule-set-version N [--db PATH]`：把会场绑定指针回滚到链上既有版本并立即失效旧缓存。
+- `python3 -m promo_slot_allocator.cli margin-rules [--db PATH]`：列出规则版本链与全部会场绑定。
+
+## 5. 毛利规则版本化语义
+
+1. **只追加链**：`publish-margin-rules` 仅插入新版本；内容相同（指纹一致）的发布去重，不产生新版本。历史节点不可变，回滚只移动 `venue_margin_bindings` 指针。
+2. **单有效底线**：每个 `venue_id` 绑定表仅一行；解析顺序为“会场显式绑定 → 全局 `*` 默认绑定”。
+3. **失败保留上一版**：绑定 / 回滚目标版本不存在或事务内任何语句失败时整体回滚，绑定维持原值。
+4. **缓存即时失效**：规则更新或回滚引起绑定指纹变化后，`MarginRuleSetCache` 按 `(venue_id, fingerprint)` 纪元立即驱逐旧指纹全部缓存条目。
+5. **回执自包含溯源**：回执头固化规则版本号、指纹与全量规则快照；拦截记录固化类目、命中规则 ID、候选规则集与命中规则快照，规则链后续变更 / 回滚不影响历史还原。

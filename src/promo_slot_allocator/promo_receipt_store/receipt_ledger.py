@@ -14,7 +14,11 @@ from promo_slot_allocator.core.promo_store import (
     ReceiptNotFoundError,
     atomic_write_json,
 )
-from promo_slot_allocator.margin_floor_guard.contracts import GuardVerdict
+from promo_slot_allocator.margin_floor_guard.contracts import GuardVerdict, MarginRule
+from promo_slot_allocator.margin_floor_guard.rule_version_contracts import (
+    MarginRuleSetVersion,
+    canonical_rule_dicts,
+)
 from promo_slot_allocator.promo_receipt_store.contracts import (
     AllocationReceipt,
     GuardBlockRecord,
@@ -30,9 +34,12 @@ from promo_slot_allocator.slot_constraint_solver.contracts import (
 def compute_receipt_digest(
     plan: QuotaAllocationPlan,
     guard_blocks: list[GuardBlockRecord],
+    *,
+    margin_rule_set_version: int | None = None,
+    margin_rule_fingerprint: str | None = None,
 ) -> str:
-    """Compute canonical SHA-256 audit digest over policy, slots, and margin blocks."""
-    canonical = {
+    """Compute canonical SHA-256 audit digest over policy, margin rules, slots and blocks."""
+    canonical: dict[str, Any] = {
         "request_id": plan.request_id,
         "venue_id": plan.venue_id,
         "campaign_id": plan.campaign_id,
@@ -52,23 +59,49 @@ def compute_receipt_digest(
             for b in guard_blocks
         ],
     }
+    # Anchor the digest to both version chains so a receipt is single-key traceable
+    # to the exact policy + margin-rule generation that produced it.
+    if margin_rule_set_version is not None:
+        canonical["margin_rule_set_version"] = margin_rule_set_version
+    if margin_rule_fingerprint:
+        canonical["margin_rule_fingerprint"] = margin_rule_fingerprint
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
-def build_guard_block_records(blocked: tuple[GuardVerdict, ...]) -> list[GuardBlockRecord]:
-    """Convert margin-guard blocked verdicts into persistable ledger records."""
-    return [
-        GuardBlockRecord(
-            sku_id=item.listing.candidate.sku_id,
-            brand_id=item.listing.candidate.brand_id,
-            rule_id=item.applied_rule_id,
-            verdict=item.verdict,
-            net_margin_rate=str(item.breakdown.net_margin_rate),
-            reason=item.reason,
+def build_guard_block_records(
+    blocked: tuple[GuardVerdict, ...],
+    *,
+    rules_by_id: dict[str, MarginRule] | None = None,
+) -> list[GuardBlockRecord]:
+    """Convert margin-guard blocked verdicts into persistable ledger records.
+
+    When `rules_by_id` is provided, each block embeds the full snapshot of the rule
+    that fired, so historical receipts reconstruct the exact hit rule even after the
+    live rule chain has been updated or rolled back.
+    """
+    records: list[GuardBlockRecord] = []
+    for item in blocked:
+        candidate = item.listing.candidate
+        snapshot: dict[str, Any] | None = None
+        if rules_by_id is not None:
+            fired = rules_by_id.get(item.applied_rule_id)
+            if fired is not None:
+                snapshot = canonical_rule_dicts([fired])[0]
+        records.append(
+            GuardBlockRecord(
+                sku_id=candidate.sku_id,
+                brand_id=candidate.brand_id,
+                category=candidate.category,
+                rule_id=item.applied_rule_id,
+                matched_rule_ids=tuple(item.matched_rule_ids),
+                verdict=item.verdict,
+                net_margin_rate=str(item.breakdown.net_margin_rate),
+                reason=item.reason,
+                rule_snapshot=snapshot,
+            )
         )
-        for item in blocked
-    ]
+    return records
 
 
 class SQLiteReceiptLedger:
@@ -87,8 +120,8 @@ class SQLiteReceiptLedger:
         receipt_id = str(row["receipt_id"])
         slot_rows = conn.execute(
             """
-            SELECT slot_index, sku_id, brand_id, shop_id, channel,
-                   final_score, net_margin_rate, urgency_multiplier
+            SELECT slot_index, sku_id, brand_id, shop_id, category, channel,
+                   applied_rule_id, final_score, net_margin_rate, urgency_multiplier
             FROM receipt_slot_items
             WHERE receipt_id = ?
             ORDER BY slot_index ASC
@@ -97,7 +130,8 @@ class SQLiteReceiptLedger:
         ).fetchall()
         block_rows = conn.execute(
             """
-            SELECT sku_id, brand_id, rule_id, verdict, net_margin_rate, reason
+            SELECT sku_id, brand_id, category, rule_id, matched_rule_ids,
+                   rule_snapshot_json, verdict, net_margin_rate, reason
             FROM receipt_guard_blocks
             WHERE receipt_id = ?
             ORDER BY id ASC
@@ -111,13 +145,13 @@ class SQLiteReceiptLedger:
                 sku_id=str(sr["sku_id"]),
                 brand_id=str(sr["brand_id"]),
                 shop_id=str(sr["shop_id"]),
-                category="persisted",
+                category=str(sr["category"] or "persisted"),
                 channel=str(sr["channel"]),
                 final_utility=float(sr["final_score"]),
                 net_margin_rate=str(sr["net_margin_rate"]),
                 urgency_multiplier=float(sr["urgency_multiplier"]),
                 urgency_phase="recorded",
-                applied_rule_id="recorded",
+                applied_rule_id=str(sr["applied_rule_id"] or "recorded"),
             )
             for sr in slot_rows
         )
@@ -125,13 +159,25 @@ class SQLiteReceiptLedger:
             GuardBlockRecord(
                 sku_id=str(br["sku_id"]),
                 brand_id=str(br["brand_id"]),
+                category=str(br["category"] or ""),
                 rule_id=str(br["rule_id"]),
+                matched_rule_ids=tuple(
+                    r for r in str(br["matched_rule_ids"] or "").split(",") if r
+                ),
                 verdict=str(br["verdict"]),
                 net_margin_rate=str(br["net_margin_rate"]),
                 reason=str(br["reason"]),
+                rule_snapshot=(
+                    json.loads(str(br["rule_snapshot_json"]))
+                    if br["rule_snapshot_json"]
+                    else None
+                ),
             )
             for br in block_rows
         )
+
+        snapshot_raw = row["margin_rule_snapshot_json"] if "margin_rule_snapshot_json" in row.keys() else None
+        rule_snapshot = tuple(json.loads(str(snapshot_raw))) if snapshot_raw else ()
 
         return AllocationReceipt(
             receipt_id=receipt_id,
@@ -140,6 +186,17 @@ class SQLiteReceiptLedger:
             campaign_id=str(row["campaign_id"]),
             policy_version=int(row["policy_version"]),
             policy_hash=str(row["policy_hash"]),
+            margin_rule_set_version=(
+                int(row["margin_rule_set_version"])
+                if row["margin_rule_set_version"] is not None
+                else None
+            ),
+            margin_rule_fingerprint=(
+                str(row["margin_rule_fingerprint"])
+                if row["margin_rule_fingerprint"] is not None
+                else None
+            ),
+            margin_rule_snapshot=rule_snapshot,
             total_slots=int(row["total_slots"]),
             allocated_slots=int(row["allocated_slots"]),
             blocked_count=int(row["blocked_count"]),
@@ -178,14 +235,32 @@ class SQLiteReceiptLedger:
         blocked: tuple[GuardVerdict, ...],
         *,
         created_at: str | None = None,
+        active_rule_set: MarginRuleSetVersion | None = None,
     ) -> AllocationReceipt:
-        """Atomically persist receipt header, allocated slot rows, and margin-guard blocks."""
+        """Atomically persist receipt header, slot rows, margin-guard blocks and rule snapshot."""
         existing = self.find_by_request_id(plan.request_id)
         if existing is not None:
             return existing
 
-        guard_blocks = build_guard_block_records(blocked)
-        digest = compute_receipt_digest(plan, guard_blocks)
+        rules_by_id: dict[str, MarginRule] | None = None
+        rule_set_version: int | None = None
+        rule_fingerprint: str | None = None
+        rule_snapshot_json: str | None = None
+        if active_rule_set is not None:
+            rules_by_id = {rule.rule_id: rule for rule in active_rule_set.rules}
+            rule_set_version = active_rule_set.rule_set_version
+            rule_fingerprint = active_rule_set.fingerprint
+            rule_snapshot_json = json.dumps(
+                canonical_rule_dicts(active_rule_set.rules), sort_keys=True
+            )
+
+        guard_blocks = build_guard_block_records(blocked, rules_by_id=rules_by_id)
+        digest = compute_receipt_digest(
+            plan,
+            guard_blocks,
+            margin_rule_set_version=rule_set_version,
+            margin_rule_fingerprint=rule_fingerprint,
+        )
         receipt_id = f"rcpt_{digest[:16]}"
         ts_now = created_at or datetime.now(timezone.utc).isoformat()
         metrics_dict = plan.metrics.to_dict()
@@ -195,9 +270,11 @@ class SQLiteReceiptLedger:
                 """
                 INSERT INTO slot_receipts (
                     receipt_id, request_id, venue_id, campaign_id,
-                    policy_version, policy_hash, total_slots, allocated_slots,
-                    blocked_count, degraded_reason, payload_digest, metrics_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    policy_version, policy_hash,
+                    margin_rule_set_version, margin_rule_fingerprint, margin_rule_snapshot_json,
+                    total_slots, allocated_slots, blocked_count, degraded_reason,
+                    payload_digest, metrics_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     receipt_id,
@@ -206,6 +283,9 @@ class SQLiteReceiptLedger:
                     plan.campaign_id,
                     plan.policy_version,
                     plan.policy_hash,
+                    rule_set_version,
+                    rule_fingerprint,
+                    rule_snapshot_json,
                     plan.metrics.requested_slots,
                     plan.metrics.allocated_slots,
                     len(guard_blocks),
@@ -220,8 +300,9 @@ class SQLiteReceiptLedger:
                     """
                     INSERT INTO receipt_slot_items (
                         receipt_id, slot_index, sku_id, brand_id, shop_id,
-                        channel, final_score, net_margin_rate, urgency_multiplier
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        category, channel, applied_rule_id,
+                        final_score, net_margin_rate, urgency_multiplier
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         receipt_id,
@@ -229,7 +310,9 @@ class SQLiteReceiptLedger:
                         slot.sku_id,
                         slot.brand_id,
                         slot.shop_id,
+                        slot.category,
                         slot.channel,
+                        slot.applied_rule_id,
                         slot.final_utility,
                         slot.net_margin_rate,
                         slot.urgency_multiplier,
@@ -239,14 +322,21 @@ class SQLiteReceiptLedger:
                 conn.execute(
                     """
                     INSERT INTO receipt_guard_blocks (
-                        receipt_id, sku_id, brand_id, rule_id, verdict, net_margin_rate, reason
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        receipt_id, sku_id, brand_id, category, rule_id,
+                        matched_rule_ids, rule_snapshot_json,
+                        verdict, net_margin_rate, reason
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         receipt_id,
                         blk.sku_id,
                         blk.brand_id,
+                        blk.category,
                         blk.rule_id,
+                        ",".join(blk.matched_rule_ids),
+                        json.dumps(blk.rule_snapshot, sort_keys=True)
+                        if blk.rule_snapshot
+                        else None,
                         blk.verdict,
                         blk.net_margin_rate,
                         blk.reason,
@@ -260,6 +350,11 @@ class SQLiteReceiptLedger:
             campaign_id=plan.campaign_id,
             policy_version=plan.policy_version,
             policy_hash=plan.policy_hash,
+            margin_rule_set_version=rule_set_version,
+            margin_rule_fingerprint=rule_fingerprint,
+            margin_rule_snapshot=(
+                tuple(json.loads(rule_snapshot_json)) if rule_snapshot_json else ()
+            ),
             total_slots=plan.metrics.requested_slots,
             allocated_slots=plan.metrics.allocated_slots,
             blocked_count=len(guard_blocks),
@@ -284,6 +379,9 @@ class SQLiteReceiptLedger:
         if query.policy_version is not None:
             clauses.append("policy_version = ?")
             params.append(int(query.policy_version))
+        if query.margin_rule_set_version is not None:
+            clauses.append("margin_rule_set_version = ?")
+            params.append(int(query.margin_rule_set_version))
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         limit = max(1, min(200, int(query.limit)))
@@ -301,16 +399,25 @@ class SQLiteReceiptLedger:
         params = (venue_id,) if venue_id else ()
         with self.store.read_session() as conn:
             rows = conn.execute(
-                f"SELECT allocated_slots, blocked_count, policy_version, degraded_reason FROM slot_receipts {where_sql}",
+                f"SELECT allocated_slots, blocked_count, policy_version, "
+                f"degraded_reason, margin_rule_set_version FROM slot_receipts {where_sql}",
                 params,
             ).fetchall()
         versions = sorted({int(r["policy_version"]) for r in rows})
+        margin_versions = sorted(
+            {
+                int(r["margin_rule_set_version"])
+                for r in rows
+                if r["margin_rule_set_version"] is not None
+            }
+        )
         return LedgerSummary(
             total_receipts=len(rows),
             total_allocated_slots=sum(int(r["allocated_slots"]) for r in rows),
             total_blocked_candidates=sum(int(r["blocked_count"]) for r in rows),
             policy_versions_seen=tuple(versions),
             degraded_runs=sum(1 for r in rows if r["degraded_reason"] is not None),
+            margin_rule_versions_seen=tuple(margin_versions),
         )
 
     def export_manifest(self, target_path: str | Path, query: ReceiptQueryFilter | None = None) -> Path:

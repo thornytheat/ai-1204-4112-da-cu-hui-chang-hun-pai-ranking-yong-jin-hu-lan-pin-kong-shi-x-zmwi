@@ -16,7 +16,7 @@
 
 1. `campaign_intent_scorer`：基于 log-sum-exp 数值稳定化 softmax 的大促秒杀 vs 自然逛街意图打分。
 2. `multitask_bid_ranker`：自然商品预期 GMV 与商业广告 eCPM 异构混排融合，结合截断式 IPS 位置偏置纠偏。
-3. `margin_floor_guard`：基于 `Decimal` 精确算术的毛利、补贴、网关费、广告抵扣核算与多级规则优先级仲裁。
+3. `margin_floor_guard`：基于 `Decimal` 精确算术的毛利、补贴、网关费、广告抵扣核算与多级规则优先级仲裁；独立只追加规则版本链、会场绑定指针、回滚与规则纪元缓存失效（全站毛利红线急调单键覆盖、失败保留上一版）。
 4. `brand_freq_capper`：SQLite WAL 品牌 / 店铺坑位频控计数器与大促策略版本注册中心（含生效窗重叠校验）。
 5. `countdown_urgency_decay`：大促倒计时分段紧迫度加权、过期秒杀强制压制与按策略哈希自动失效的曲线缓存。
 6. `slot_constraint_solver`：Hamilton 最大余数法整坑配额守恒、广告最小间距约束与空候选安全降级指标计算。
@@ -60,6 +60,10 @@ docker compose up --build
 | `POST` | `/api/allocate` | 执行 7 模块混排精排、护栏、频控与回执落库 |
 | `POST` | `/api/policy/publish` | 发布新版本大促策略（校验时间窗重叠并刷新下游缓存） |
 | `GET` | `/api/policy/current` | 查询当前生效策略及历史版本 |
-| `GET` | `/api/receipts` | 按会场、活动、策略版本或 `receipt_id` 查询回执 |
+| `GET` | `/api/receipts` | 按会场、活动、策略版本、毛利规则版本或 `receipt_id` 查询回执 |
+| `POST` | `/api/margin-rules/publish` | 追加全站毛利规则版本链节点并可绑定全局 / 指定会场 |
+| `POST` | `/api/margin-rules/bind` | 单事务切换会场规则绑定（失败保留上一版） |
+| `POST` | `/api/margin-rules/rollback` | 回滚会场规则绑定到链上既有版本并立即失效旧缓存 |
+| `GET` | `/api/margin-rules/current` | 查询规则版本链、会场绑定与某会场当前生效规则集 |
 
 详细契约与深度算法说明见 [docs/SPEC.md](docs/SPEC.md) 与 [docs/DEPTH.md](docs/DEPTH.md)。

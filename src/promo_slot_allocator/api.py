@@ -31,6 +31,10 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/policy/publish", "summary": "Publish versioned campaign slot policy"},
     {"method": "GET", "path": "/api/policy/current", "summary": "Inspect active policy and history"},
     {"method": "GET", "path": "/api/receipts", "summary": "Query persisted allocation receipts"},
+    {"method": "POST", "path": "/api/margin-rules/publish", "summary": "Append a site-wide margin-rule version-chain node"},
+    {"method": "POST", "path": "/api/margin-rules/bind", "summary": "Atomically switch a venue to a rule-set version"},
+    {"method": "POST", "path": "/api/margin-rules/rollback", "summary": "Roll a venue binding back to a prior rule-set version"},
+    {"method": "GET", "path": "/api/margin-rules/current", "summary": "Inspect rule-set versions and venue bindings"},
 )
 
 
@@ -106,6 +110,83 @@ def dispatch_promo_api(
             bundle = service.allocate_venue_slots(body)
             return int(HTTPStatus.OK), bundle.to_dict()
 
+        if verb == "GET" and path == "/api/margin-rules/current":
+            venue_id = (query.get("venue_id") or [None])[0]
+            versions = service.list_margin_rule_versions()
+            payload: dict[str, Any] = {
+                "rule_set_versions": [v.to_dict() for v in versions],
+                "bindings": [b.__dict__ for b in service.list_margin_bindings()],
+            }
+            if venue_id:
+                active = service.get_active_margin_rule_set(venue_id)
+                payload["venue_id"] = venue_id
+                payload["active_rule_set"] = active.to_dict() if active else None
+            return int(HTTPStatus.OK), payload
+
+        if verb == "POST" and path == "/api/margin-rules/publish":
+            if not isinstance(body, dict):
+                return int(HTTPStatus.BAD_REQUEST), {
+                    "error": "INVALID_JSON_BODY",
+                    "message": "Expected JSON object body",
+                }
+            rules = body.get("rules")
+            if not isinstance(rules, list) or not rules:
+                return int(HTTPStatus.BAD_REQUEST), {
+                    "error": "MARGIN_VIOLATION",
+                    "message": "rules must be a non-empty list",
+                }
+            result = service.publish_margin_rule_set(
+                rules,
+                change_note=str(body.get("change_note", "")),
+                bind_venues=tuple(body.get("bind_venues") or ()),
+                bind_global=bool(body.get("bind_global", False)),
+            )
+            return int(HTTPStatus.CREATED), {
+                "status": "published",
+                "rule_set": result.rule_set.to_dict(),
+                "bound_venues": list(result.bound_venues),
+                "published_at": result.published_at,
+            }
+
+        if verb == "POST" and path == "/api/margin-rules/bind":
+            if not isinstance(body, dict):
+                return int(HTTPStatus.BAD_REQUEST), {
+                    "error": "INVALID_JSON_BODY",
+                    "message": "Expected JSON object body",
+                }
+            switch = service.switch_venue_margin_binding(
+                str(body["venue_id"]),
+                int(body["rule_set_version"]),
+            )
+            return int(HTTPStatus.OK), {
+                "status": "bound",
+                "venue_id": switch.venue_id,
+                "previous_rule_set_version": switch.previous_rule_set_version,
+                "active_rule_set_version": switch.active_rule_set_version,
+                "active_fingerprint": switch.active_fingerprint,
+                "switched": switch.switched,
+                "updated_at": switch.updated_at,
+            }
+
+        if verb == "POST" and path == "/api/margin-rules/rollback":
+            if not isinstance(body, dict):
+                return int(HTTPStatus.BAD_REQUEST), {
+                    "error": "INVALID_JSON_BODY",
+                    "message": "Expected JSON object body",
+                }
+            rollback = service.rollback_venue_margin_rules(
+                str(body["venue_id"]),
+                int(body["rule_set_version"]),
+            )
+            return int(HTTPStatus.OK), {
+                "status": "rolled_back",
+                "venue_id": rollback.venue_id,
+                "rolled_back_from_version": rollback.rolled_back_from_version,
+                "restored_rule_set_version": rollback.restored_rule_set_version,
+                "restored_fingerprint": rollback.restored_fingerprint,
+                "updated_at": rollback.updated_at,
+            }
+
         if verb == "GET" and path == "/api/receipts":
             receipt_id = (query.get("receipt_id") or [None])[0]
             if receipt_id:
@@ -114,11 +195,15 @@ def dispatch_promo_api(
             venue_id = (query.get("venue_id") or [None])[0]
             campaign_id = (query.get("campaign_id") or [None])[0]
             policy_ver_raw = (query.get("policy_version") or [None])[0]
+            margin_ver_raw = (query.get("margin_rule_set_version") or [None])[0]
             limit = int((query.get("limit") or ["20"])[0])
             filt = ReceiptQueryFilter(
                 venue_id=venue_id,
                 campaign_id=campaign_id,
                 policy_version=int(policy_ver_raw) if policy_ver_raw is not None else None,
+                margin_rule_set_version=(
+                    int(margin_ver_raw) if margin_ver_raw is not None else None
+                ),
                 limit=limit,
             )
             items = service.list_receipts(filt)
